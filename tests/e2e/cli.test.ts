@@ -113,6 +113,42 @@ function startRequestCatcher() {
   };
 }
 
+function openAiSse(events: object[]): Response {
+  return new Response(
+    `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function startFakeLiteLlm(responses: object[][]) {
+  const requests: Array<{ headers: Headers; body: any }> = [];
+  let responseIndex = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname === "/v1/models") {
+        return Response.json({ data: [{ id: "local/test-model" }] });
+      }
+      if (request.method === "POST" && url.pathname === "/v1/chat/completions") {
+        requests.push({ headers: request.headers, body: await request.json() });
+        const events = responses[responseIndex++];
+        if (!events) return Response.json({ error: { message: "fixture exhausted" } }, { status: 500 });
+        return openAiSse(events);
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    requests,
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
 function startLogoutIssuer(
   revokeStatuses: number[],
   authPath?: string,
@@ -330,6 +366,7 @@ The prompt may be passed as arguments or piped on stdin when no prompt args are 
 TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.
 Operational progress and diagnostics are written to stderr. JSON output keeps raw Markdown in \`output\`.
 With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.
+LiteLLM: set FX_PROVIDER=litellm, LITELLM_BASE_URL, LITELLM_API_KEY, and FX_MODEL.
 `;
 
       for (const alias of ["--help", "-h"]) {
@@ -2067,6 +2104,215 @@ describe("cli: Keychain authentication", () => {
           ],
           { encoding: "utf8" },
         );
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("cli: LiteLLM provider", () => {
+  test(
+    "LiteLLM command scope is checked before provider configuration",
+    async () => {
+      const help = await runFx(["ask", "--help"], {
+        env: {
+          FX_PROVIDER: "litellm",
+          LITELLM_BASE_URL: undefined,
+          LITELLM_API_KEY: undefined,
+          FX_MODEL: undefined,
+        },
+      });
+      expect(help.code).toBe(0);
+      expect(help.stderr).toBe("");
+      expect(help.stdout).toContain("LiteLLM: set FX_PROVIDER=litellm");
+
+      const unsupported = await runFx(["status", "--json"], {
+        env: {
+          FX_PROVIDER: "litellm",
+          LITELLM_BASE_URL: undefined,
+          LITELLM_API_KEY: undefined,
+          FX_MODEL: undefined,
+        },
+      });
+      expect(unsupported.code).toBe(1);
+      expect(unsupported.stdout).toBe("");
+      expect(unsupported.stderr).toContain("currently supports native `fx ask` only");
+      expect(unsupported.stderr).not.toContain("requires LITELLM_");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "unknown providers fail closed before credential loading",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-provider-unknown-"));
+      try {
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Do not send this."],
+          {
+            cwd: root,
+            env: {
+              HOME: root,
+              FX_PROVIDER: "unknown-provider",
+              AI_GATEWAY_API_KEY: "must-not-send",
+              FX_MODEL: "local/test-model",
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code).toBe(1);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain("unknown FX_PROVIDER");
+        expect(result.stderr).not.toContain("must-not-send");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask streams text with isolated OpenAI headers",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-litellm-text-"));
+      const server = startFakeLiteLlm([
+        [
+          { choices: [{ delta: { content: "Lite" }, finish_reason: null }] },
+          { choices: [{ delta: { content: "LLM text" }, finish_reason: "stop" }] },
+          { choices: [], usage: { prompt_tokens: 8, completion_tokens: 3 } },
+        ],
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Reply from LiteLLM."],
+          {
+            cwd: root,
+            env: {
+              ...NO_GATEWAY_AUTH,
+              HOME: root,
+              FX_PROVIDER: "litellm",
+              LITELLM_BASE_URL: server.baseUrl,
+              LITELLM_API_KEY: "litellm-only-key",
+              FX_MODEL: "local/test-model",
+              FX_AUTO_UPGRADE: "0",
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, result.stderr + result.stdout).toBe(0);
+        expect(result.stderr).toBe("");
+        expect(JSON.parse(result.stdout).output.trim()).toBe("LiteLLM text");
+        expect(server.requests).toHaveLength(1);
+        const request = server.requests[0]!;
+        expect(request.headers.get("authorization")).toBe("Bearer litellm-only-key");
+        expect(request.headers.get("x-vercel-ai-gateway-team")).toBeNull();
+        expect(request.headers.get("ai-gateway-protocol-version")).toBeNull();
+        expect(request.headers.get("ai-language-model-id")).toBeNull();
+        expect(request.headers.get("http-referer")).toBeNull();
+        expect(request.headers.get("x-title")).toBeNull();
+        expect(request.body.model).toBe("local/test-model");
+        expect(request.body.stream).toBe(true);
+        expect(request.body.stream_options).toEqual({ include_usage: true });
+        expect(request.body.tools[0]).toHaveProperty("function.parameters");
+        expect(request.body.tool_choice).toBeUndefined();
+        expect(JSON.stringify(request.body)).not.toContain("inputSchema");
+      } finally {
+        server.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "LiteLLM auth never falls back to Vercel credentials",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-litellm-auth-"));
+      try {
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Do not send this."],
+          {
+            cwd: root,
+            env: {
+              HOME: root,
+              FX_PROVIDER: "litellm",
+              LITELLM_BASE_URL: "https://litellm.example.com/v1",
+              LITELLM_API_KEY: undefined,
+              AI_GATEWAY_API_KEY: "must-not-fallback",
+              VERCEL_OIDC_TOKEN: "must-not-fallback-oidc",
+              FX_MODEL: "local/test-model",
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code).toBe(1);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).toContain("LiteLLM requires LITELLM_API_KEY");
+        expect(result.stderr).toContain("never used as a fallback");
+        expect(result.stderr).not.toContain("must-not-fallback");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask correlates LiteLLM tool calls and results",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-litellm-tool-"));
+      const server = startFakeLiteLlm([
+        [
+          {
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: "call_pwd",
+                  function: { name: "run", arguments: '{"command":"pwd"}' },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+          },
+        ],
+        [
+          { choices: [{ delta: { content: "tool round trip complete" }, finish_reason: "stop" }] },
+          { choices: [], usage: { prompt_tokens: 20, completion_tokens: 4 } },
+        ],
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--yolo", "--quiet", "--json", "--no-save", "Run pwd once."],
+          {
+            cwd: root,
+            env: {
+              ...NO_GATEWAY_AUTH,
+              HOME: root,
+              FX_PROVIDER: "litellm",
+              LITELLM_BASE_URL: server.baseUrl,
+              LITELLM_API_KEY: "litellm-tool-key",
+              FX_MODEL: "local/test-model",
+              FX_AUTO_UPGRADE: "0",
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        expect(result.code, result.stderr + result.stdout).toBe(0);
+        expect(result.stderr).toContain("YOLO enabled: permissions and sandboxing disabled");
+        expect(result.stderr).not.toContain("litellm-tool-key");
+        expect(JSON.parse(result.stdout).output.trim()).toBe("tool round trip complete");
+        expect(server.requests).toHaveLength(2);
+        const messages = server.requests[1]!.body.messages;
+        expect(messages.some((message: any) =>
+          message.role === "assistant" && message.tool_calls?.[0]?.id === "call_pwd"
+        )).toBe(true);
+        expect(messages.some((message: any) =>
+          message.role === "tool" && message.tool_call_id === "call_pwd" && typeof message.content === "string"
+        )).toBe(true);
+      } finally {
+        server.stop();
         rmSync(root, { recursive: true, force: true });
       }
     },

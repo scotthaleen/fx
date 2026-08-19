@@ -331,6 +331,9 @@ class PgsoCorpusTests(unittest.TestCase):
             "TMUX",
             "TMUX_TMPDIR",
             "AI_GATEWAY_API_KEY",
+            "FX_PROVIDER",
+            "LITELLM_API_KEY",
+            "LITELLM_BASE_URL",
             "FX_TRACE_LOG",
             "FX_TRACE_SCOPES",
         ):

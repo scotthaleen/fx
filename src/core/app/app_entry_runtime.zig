@@ -46,6 +46,8 @@ pub const Config = struct {
     gateway_retry_count: usize,
     gateway_chat_url: []const u8,
     gateway_provider: gateway_provider.Provider,
+    external_api_key_env: ?[]const u8 = null,
+    missing_credential_message: []const u8 = @import("../auth/credentials.zig").missing_credential_message,
     background_process_provider: background_process_provider.Provider =
         background_process_provider.unavailable_provider,
     url_opener: host.UrlOpener,
@@ -393,6 +395,8 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .gateway_retry_count = cfg.gateway_retry_count,
         .gateway_chat_url = cfg.gateway_chat_url,
         .gateway_provider = cfg.gateway_provider,
+        .external_api_key_env = cfg.external_api_key_env,
+        .missing_credential_message = cfg.missing_credential_message,
         .background_process_provider = cfg.background_process_provider,
         .url_opener = cfg.url_opener,
         .secret_store = cfg.secret_store,
