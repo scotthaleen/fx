@@ -182,7 +182,17 @@ fn prepareFramePlan(
     try options.scroll_plan.validate(plan.layout.rows);
     const terminal_scroll_rows = options.scroll_plan.terminal_scroll_rows;
     if (terminal_scroll_rows > 0) {
-        invalidateCurrentOwnedBand(plan, .terminal_scroll);
+        const band = paint_plan.paintedContentBand(plan.*);
+        if (!band.isEmpty()) {
+            if (plan.invalidation.len < paint_plan.max_frame_invalidation_ranges) {
+                appendFrameInvalidation(plan, .{
+                    .reason = .terminal_scroll,
+                    .top = band.top,
+                    .bottom = band.bottom,
+                });
+            }
+            plan.footer_clean_allowed = false;
+        }
     }
     if (committed_frame_layout.layout_id != 0) {
         invalidateOwnedBandChange(
@@ -562,6 +572,51 @@ test "frame preparation invalidations preserve owned band and clean flag semanti
     invalidateCurrentOwnedBand(&empty_band_plan, .terminal_scroll);
     try std.testing.expect(empty_band_plan.footer_clean_allowed);
     try std.testing.expect(empty_band_plan.invalidation.isEmpty());
+}
+
+test "planned scroll preserves saturated destructive invalidations" {
+    var sink = BuilderSink{};
+    defer sink.deinit(std.testing.allocator);
+    var shell = try TestShell.init(std.testing.allocator, sink.sink());
+    shell.bind();
+    defer shell.deinit();
+
+    var plan = testPlan();
+    try plan.invalidation.append(.{
+        .reason = .external_clear,
+        .top = 2,
+        .bottom = 2,
+    });
+    while (plan.invalidation.len < paint_plan.max_frame_invalidation_ranges) {
+        try plan.invalidation.append(.{
+            .reason = .reserved_gap_clear,
+            .top = 3,
+            .bottom = 3,
+        });
+    }
+    const options = BuildFrameOptions{
+        .plan = plan,
+        .scroll_plan = testScrollPlan(1),
+    };
+    _ = try prepareFramePlan(&plan, &shell.shadow, .{}, &options);
+
+    try std.testing.expectEqual(
+        @as(u8, paint_plan.max_frame_invalidation_ranges),
+        plan.invalidation.len,
+    );
+    try std.testing.expectEqual(
+        paint_plan.FrameInvalidationReason.external_clear,
+        plan.invalidation.ranges()[0].reason,
+    );
+    try std.testing.expect(!plan.footer_clean_allowed);
+
+    var metrics: Metrics = .{};
+    const result = try buildAndFlushFrame(std.testing.allocator, &shell, &metrics, .{
+        .plan = plan,
+        .scroll_plan = testScrollPlan(1),
+    });
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(result.full_repaint);
 }
 
 test "buildAndFlushFrame runs body footer activity painters and one commit" {
