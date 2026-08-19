@@ -350,6 +350,9 @@ Interactive terminal: http://localhost:8080/sdk/term-demo.html
 ```
 
 These are local development pages and are not publicly hosted links.
+The interactive terminal reads an optional AI Gateway key from the browser's
+`localStorage.FX_API_KEY`. Without that key, the page uses a localStorage-backed
+OAuth session store so `fx login` can persist and refresh a browser login.
 
 Maintainer references:
 
