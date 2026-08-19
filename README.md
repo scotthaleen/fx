@@ -65,6 +65,24 @@ Use `fx ask` for a single request:
 fx ask "explain the changes in this repository"
 ```
 
+### Use LiteLLM with `fx ask`
+
+The native CLI can send noninteractive `fx ask` requests to a LiteLLM proxy that supports the OpenAI Chat Completions API:
+
+```bash
+FX_PROVIDER=litellm \
+LITELLM_BASE_URL=https://litellm.example.com/v1 \
+LITELLM_API_KEY=your_litellm_key \
+FX_MODEL=your_litellm_model \
+fx ask "explain the changes in this repository"
+```
+
+`LITELLM_BASE_URL` must use HTTPS. For local development, fx also accepts loopback HTTP URLs such as `http://127.0.0.1:4000/v1`. URLs with user information, queries, or fragments are rejected. `LITELLM_API_KEY` is required, including for loopback endpoints.
+
+This integration sends the LiteLLM key only as an `Authorization: Bearer` header. It does not fall back to Vercel credentials and does not send Vercel team or protocol headers. fx requests `<base>/models` for OpenAI-compatible model IDs and posts streamed requests to `<base>/chat/completions`.
+
+The first LiteLLM release supports native text-only `fx ask` requests. Interactive mode, image attachments, ACP, credits, provider web search, Vercel usage reconciliation, and persistent LiteLLM configuration are not supported. Omit `FX_PROVIDER` to keep the default Vercel AI Gateway behavior.
+
 fx starts in `auto` permission mode. Routine understood development actions run directly; unresolved sensitive actions receive one bounded automatic review. A blocked action may return an exact approval request that the agent can send to fx's real permission screen. Ordinary question text never grants permission. See [Permissions](https://fx.sh/docs/configure-fx/permissions) for other modes and persistent rules.
 
 JSON and quiet requests stay noninteractive by default. Add `--prompt-permissions` to allow the existing Y/N approval prompt when stdin is a TTY. Prompt text is written to stderr, so JSON stdout stays parseable and quiet stdout stays empty. Piped or redirected stdin remains noninteractive and fails instead of waiting for approval.

@@ -5,6 +5,7 @@ const secret = @import("../core/auth/secret.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const openai_sse = @import("../core/openai/openai_sse.zig");
 const types = @import("../core/shared/types.zig");
 
 pub fn isRetryableGatewayError(err: anyerror) bool {
@@ -182,6 +183,7 @@ const gateway_connection_setup_timeout_ms: i64 = 30_000;
 const gateway_retry_after_max_ns: u64 = 5 * std.time.ns_per_s;
 const gateway_transfer_buffer_bytes: usize = 256 * 1024;
 const provider_failure_detail_max_bytes: usize = 600;
+const max_error_body_bytes: usize = 1024 * 1024;
 const generation_response_max_bytes: usize = 128 * 1024;
 const generation_lookup_timeout_ms: i64 = 30_000;
 // Covers a 4 MiB string at worst-case JSON escaping plus SSE framing.
@@ -580,6 +582,27 @@ fn failedGatewayJsonStatus(status: std.http.Status) ?std.http.Status {
     return if (status == .ok) null else status;
 }
 
+fn readBoundedErrorBody(alloc: std.mem.Allocator, reader: anytype) !?[]u8 {
+    return reader.allocRemaining(alloc, .limited(max_error_body_bytes)) catch |err| switch (err) {
+        error.StreamTooLong => null,
+        else => return err,
+    };
+}
+
+test "native stream error body read is bounded to one MiB" {
+    const alloc = std.testing.allocator;
+    const oversized = try alloc.alloc(u8, max_error_body_bytes + 1);
+    defer alloc.free(oversized);
+    @memset(oversized, 'x');
+    var reader = std.Io.Reader.fixed(oversized);
+    try std.testing.expect((try readBoundedErrorBody(alloc, &reader)) == null);
+
+    var small_reader = std.Io.Reader.fixed("provider error");
+    const small = (try readBoundedErrorBody(alloc, &small_reader)).?;
+    defer alloc.free(small);
+    try std.testing.expectEqualStrings("provider error", small);
+}
+
 test "gateway JSON transport preserves non-success HTTP status" {
     try std.testing.expect(failedGatewayJsonStatus(.ok) == null);
     try std.testing.expectEqual(std.http.Status.unauthorized, failedGatewayJsonStatus(.unauthorized).?);
@@ -763,7 +786,10 @@ const RequestOpenOverride = struct {
 const StreamCoreOptions = struct {
     setup_timing: ConnectionSetupTiming = .{},
     request_open_override: ?RequestOpenOverride = null,
+    protocol: StreamProtocol = .gateway,
 };
+
+const StreamProtocol = enum { gateway, openai };
 
 const RequestOpenOperation = struct {
     client: *std.http.Client,
@@ -1027,6 +1053,28 @@ pub fn streamGatewayCompletion(
     );
 }
 
+pub fn streamOpenAiCompletion(
+    alloc: std.mem.Allocator,
+    request: StreamRequest,
+    callback_ctx: *anyopaque,
+    on_content_chunk: StreamCallback,
+    on_tool_start: ?ToolStartCallback,
+    cancel_flag: *std.atomic.Value(bool),
+) !StreamResult {
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    return streamGatewayCompletionCoreWithOptions(
+        alloc,
+        request,
+        callback_ctx,
+        on_content_chunk,
+        on_tool_start,
+        cancel_flag,
+        null,
+        true,
+        .{ .protocol = .openai },
+    );
+}
+
 fn expectedProviderToolName(alloc: std.mem.Allocator, payload: []const u8) !?[]const u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
     defer parsed.deinit();
@@ -1175,15 +1223,16 @@ fn streamGatewayCompletionCoreWithOptions(
     const uri = try std.Uri.parse(request_url);
 
     const auth_header = try std.fmt.allocPrint(alloc, "Bearer {s}", .{request.api_key});
-    defer alloc.free(auth_header);
+    defer secret.zeroAndFree(alloc, auth_header);
 
     var extra_headers_buf: [9]std.http.Header = undefined;
-    const extra_headers = gatewayExtraHeaders(
-        &extra_headers_buf,
-        model,
-        request.team,
-        request.session_id,
-    );
+    const openai_headers = [_]std.http.Header{
+        .{ .name = "Accept", .value = "text/event-stream" },
+    };
+    const extra_headers: []const std.http.Header = switch (core_options.protocol) {
+        .gateway => gatewayExtraHeaders(&extra_headers_buf, model, request.team, request.session_id),
+        .openai => &openai_headers,
+    };
 
     var attempt: usize = 0;
     var delivery_ambiguous = false;
@@ -1359,11 +1408,10 @@ fn streamGatewayCompletionCoreWithOptions(
             else
                 null;
             debug_trace.logf("stream", "http status={d} attempt={d}", .{ @intFromEnum(status), attempt + 1 });
-            var err_out: std.Io.Writer.Allocating = .init(alloc);
-            defer err_out.deinit();
             var err_buf: [4096]u8 = undefined;
             const err_reader = response.reader(&err_buf);
-            _ = err_reader.streamRemaining(&err_out.writer) catch {};
+            const err_body = readBoundedErrorBody(alloc, err_reader) catch null;
+            defer if (retry_delay_ns != null) if (err_body) |body| alloc.free(body);
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             if (retry_delay_ns) |delay_ns| {
                 debug_trace.eventf("gateway", "http_status_retry", trace_ctx, "attempt={d} status={d} delay_ms={d}", .{
@@ -1376,7 +1424,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             return .{
                 .status = status,
-                .err_body = err_out.toOwnedSlice() catch null,
+                .err_body = err_body,
                 .retry_after_seconds = retry_after_seconds,
                 .completion = .{
                     .delivery_ambiguous = delivery_ambiguous,
@@ -1387,19 +1435,32 @@ fn streamGatewayCompletionCoreWithOptions(
         var transfer_buf: [gateway_transfer_buffer_bytes]u8 = undefined;
         const body_reader = response.reader(&transfer_buf);
         debug_trace.eventf("gateway", "before_sse_consume", trace_ctx, "attempt={d}", .{attempt + 1});
-        var completion = consumeSseStreamTraced(
-            alloc,
-            body_reader,
-            callback_ctx,
-            on_content_chunk,
-            on_tool_start,
-            request.on_reasoning_chunk,
-            request.on_tool_input_chunk,
-            cancel_flag,
-            .{ .requested_model = model, .ctx = trace_ctx },
-            expected_provider_tool_name,
-            request.content_capture_limit,
-        ) catch |err| {
+        var completion = switch (core_options.protocol) {
+            .gateway => consumeSseStreamTraced(
+                alloc,
+                body_reader,
+                callback_ctx,
+                on_content_chunk,
+                on_tool_start,
+                request.on_reasoning_chunk,
+                request.on_tool_input_chunk,
+                cancel_flag,
+                .{ .requested_model = model, .ctx = trace_ctx },
+                expected_provider_tool_name,
+                request.content_capture_limit,
+            ),
+            .openai => openai_sse.consume(
+                alloc,
+                body_reader,
+                callback_ctx,
+                on_content_chunk,
+                on_tool_start,
+                request.on_reasoning_chunk,
+                request.on_tool_input_chunk,
+                cancel_flag,
+                request.content_capture_limit,
+            ),
+        } catch |err| {
             debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
             return @as(anyerror!StreamResult, connectedIoFailure(
                 cancel_flag.load(.seq_cst),
