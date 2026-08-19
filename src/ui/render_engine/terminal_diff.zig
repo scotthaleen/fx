@@ -392,7 +392,13 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const dimensions_changed = input.previous.rows != target.rows or input.previous.cols != target.cols;
     const previous_for_diff = movement.post_movement;
     const changed_cells = countChangedCells(previous_for_diff, target, repaint_window);
-    const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or terminal_scroll_rows > 0 or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
+    const full_repaint = input.surface.plan.reset_terminal or
+        dimensions_changed or
+        (terminal_scroll_rows > 0 and !input.surface.plan.preserve_scrollback) or
+        invalidationRequiresFullRepaint(
+            input.surface.plan.invalidation,
+            input.surface.plan.preserve_scrollback,
+        );
     if (terminal_scroll_bytes.len == 0 and
         terminal_scroll_rows == 0 and
         !full_repaint and
@@ -1135,13 +1141,16 @@ fn consumeShadowTestFault(fault: ShadowTestFault) bool {
     return true;
 }
 
-fn invalidationRequiresFullRepaint(set: paint_plan.FrameInvalidationSet) bool {
+fn invalidationRequiresFullRepaint(
+    set: paint_plan.FrameInvalidationSet,
+    preserve_scrollback: bool,
+) bool {
     for (set.ranges()) |range| {
         switch (range.reason) {
             .reserved_gap_clear, .owned_band_change => {},
+            .terminal_scroll => if (!preserve_scrollback) return true,
             .resize,
             .viewport_reanchor,
-            .terminal_scroll,
             .external_clear,
             .toggle_command_output,
             .partial_write,
@@ -2376,15 +2385,26 @@ test "flushFrame uses RIS before a terminal history reset" {
     try std.testing.expect(cursor_hide < clear_scrollback);
 }
 
-test "flushFrame emits terminal scroll inside synchronized frame bytes" {
+test "flushFrame preserves unchanged rows after synchronized terminal scroll" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
     try previous.feed("\x1b[1;1Hone\x1b[2;1Htwo\x1b[3;1Hold");
 
+    const scroll_plan = testScrollPlan(1);
+    var movement = try prepareTerminalMovement(
+        std.testing.allocator,
+        &previous,
+        .{},
+        scroll_plan.terminal_scroll_rows,
+        8,
+        4,
+    );
+    defer movement.deinit(std.testing.allocator);
+
     var plan = testPlan();
     try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 2, .bottom = 4 });
     plan.footer_clean_allowed = false;
-    var surface = try makeSurface(std.testing.allocator, previous, plan);
+    var surface = try makeSurface(std.testing.allocator, movement.post_movement, plan);
     defer surface.deinit();
 
     var sink = TestSink{};
@@ -2395,7 +2415,8 @@ test "flushFrame emits terminal scroll inside synchronized frame bytes" {
         .surface = &surface,
         .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
         .synchronized_update = true,
-        .scroll_plan = testScrollPlan(1),
+        .scroll_plan = scroll_plan,
+        .prepared_movement = &movement,
         .sink = sink.frameSink(),
         .metrics = &metrics,
     });
@@ -2404,12 +2425,13 @@ test "flushFrame emits terminal scroll inside synchronized frame bytes" {
     const sync_begin = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h") orelse return error.TestExpectedSyncBegin;
     const hide = std.mem.find(u8, sink.bytes.items, "\x1b[?25l") orelse return error.TestExpectedCursorHide;
     const scroll = std.mem.find(u8, sink.bytes.items, "\x1b[4;1H\n") orelse return error.TestExpectedScroll;
-    const clear = std.mem.find(u8, sink.bytes.items, "\x1b[2;1H\x1b[2K") orelse return error.TestExpectedClear;
     const sync_end = std.mem.find(u8, sink.bytes.items, "\x1b[?2026l") orelse return error.TestExpectedSyncEnd;
     try std.testing.expect(sync_begin < hide);
     try std.testing.expect(hide < scroll);
-    try std.testing.expect(scroll < clear);
-    try std.testing.expect(clear < sync_end);
+    try std.testing.expect(scroll < sync_end);
+    try std.testing.expect(!result.full_repaint);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "two") == null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[1;1H\x1b[2K") == null);
     try std.testing.expectEqual(@as(usize, 1), sink.write_calls);
 }
 

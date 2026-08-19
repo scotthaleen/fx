@@ -11,6 +11,7 @@ const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const vt_emulator = @import("../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -503,6 +504,73 @@ test "ask presentation paints Minimal prompt and assistant into a footerless fra
     try std.testing.expect(runtime.shell.shadow_vt.?.cellAt(1, 1) != null);
     const length = try output.length(io_mod.getIo());
     try std.testing.expect(length > restore_terminal_sequence.len);
+}
+
+test "ask presentation preserves scrolled welcome while streaming growth" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-scrollback.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    const layout = zeroFooterLayout(.{
+        .rows = 8,
+        .cols = 48,
+        .content_bottom = 8,
+        .divider_top_row = 8,
+        .input_row = 8,
+        .divider_bottom_row = 8,
+        .hint_row = 8,
+    });
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .text = @constCast("tell me a short joke") },
+        true,
+        output,
+        layout,
+        .{ .row = 7, .col = 1 },
+        false,
+    );
+    defer runtime.deinit();
+
+    try runtime.pushText("FIRST_STREAMED_LINE\n");
+    try runtime.pushText("SECOND_STREAMED_LINE\n");
+    try runtime.finish();
+
+    var captured_file = try tmp.dir.openFile(std.testing.io, "ask-scrollback.log", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
+    defer alloc.free(captured);
+
+    var terminal = try vt_emulator.Grid.init(
+        alloc,
+        layout.cols,
+        layout.rows,
+    );
+    defer terminal.deinit();
+    var feed_stats = vt_emulator.FeedStats{};
+    try terminal.feedWithStats(captured, &feed_stats);
+
+    try std.testing.expect(feed_stats.scrolled);
+    try std.testing.expect(feed_stats.scroll_rows >= 2);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, captured, "Run /help for commands"),
+    );
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    var found_second_line = false;
+    var row: u16 = 1;
+    while (row <= layout.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try terminal.rowTextTrimmed(row, &row_text);
+        if (std.mem.find(u8, row_text.items, "SECOND_STREAMED_LINE") != null) {
+            found_second_line = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_second_line);
+    try std.testing.expect(std.mem.find(u8, captured, "\x1b[3J") == null);
 }
 
 test "ask presentation carries the light theme into semantic code blocks" {
