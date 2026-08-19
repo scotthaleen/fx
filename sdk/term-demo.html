@@ -116,6 +116,59 @@
       },
       clear(workspaceRoot) { localStorage.removeItem(`fx.term.history.${workspaceRoot}`); },
     };
+    const oauthSessionKey = "fx.term.oauth-session";
+    const oauthRevisionConflict = () => {
+      const error = new Error("OAuth session revision conflict");
+      error.code = "FX_OAUTH_SESSION_REVISION_CONFLICT";
+      return error;
+    };
+    const encodeOpaqueBytes = (bytes) => {
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      }
+      return btoa(binary);
+    };
+    const decodeOpaqueBytes = (value) => {
+      const binary = atob(value);
+      return Uint8Array.from(binary, (byte) => byte.charCodeAt(0));
+    };
+    const loadOAuthRecord = () => {
+      const value = localStorage.getItem(oauthSessionKey);
+      if (value === null) return null;
+      try {
+        const record = JSON.parse(value);
+        if (typeof record?.bytes !== "string" || typeof record?.revision !== "string") throw new Error();
+        return { bytes: decodeOpaqueBytes(record.bytes), revision: record.revision };
+      } catch {
+        localStorage.removeItem(oauthSessionKey);
+        return null;
+      }
+    };
+    const oauthSessionStore = {
+      load() {
+        const record = loadOAuthRecord();
+        return record ? { bytes: record.bytes.slice(), revision: record.revision } : null;
+      },
+      commit(bytes, expectedRevision) {
+        if (!(bytes instanceof Uint8Array)) throw new TypeError("OAuth session bytes must be opaque Uint8Array data");
+        const current = loadOAuthRecord();
+        if (current?.revision !== expectedRevision) throw oauthRevisionConflict();
+        const revision = crypto.randomUUID();
+        localStorage.setItem(oauthSessionKey, JSON.stringify({
+          bytes: encodeOpaqueBytes(bytes),
+          revision,
+        }));
+        return { revision };
+      },
+      remove(expectedRevision) {
+        const current = loadOAuthRecord();
+        if (!current) return "missing";
+        if (current.revision !== expectedRevision) throw oauthRevisionConflict();
+        localStorage.removeItem(oauthSessionKey);
+        return true;
+      },
+    };
 
     if (!supportsJspi()) {
       terminal.write("fx requires Chrome or Edge 137+ with JSPI support.\r\n");
@@ -127,6 +180,7 @@
         env: { AI_GATEWAY_API_KEY: localStorage.getItem("FX_API_KEY") || "" },
         configStore,
         promptHistoryStore,
+        oauthSessionStore,
       });
       window.__fxTerminal = { runtime, terminal, fitAddon, resizeObserver };
     }
