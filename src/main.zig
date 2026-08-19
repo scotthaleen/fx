@@ -50,7 +50,9 @@ const builtin_commands = @import("builtins/commands.zig");
 const command_specs = @import("core/slash_commands/command_specs.zig");
 const builtin_context = @import("builtins/context.zig");
 const builtin_gateway = @import("builtins/gateway.zig");
+const builtin_litellm = @import("builtins/litellm.zig");
 const builtin_providers = @import("builtins/providers.zig");
+const provider_selection = @import("core/providers/provider_selection.zig");
 const openai_codex_models = @import("gateway/openai_codex_models.zig");
 const openai_codex_permission_reviewer = @import("gateway/openai_codex_permission_reviewer.zig");
 const xai_grok_models = @import("gateway/xai_grok_models.zig");
@@ -2906,10 +2908,48 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
     io_mod.setRawEnviron(raw_env);
 
     const alloc = processAllocator();
+    const requested_provider = io_mod.getenv("FX_PROVIDER");
+    const provider_kind = provider_selection.kind(requested_provider) catch {
+        try writeStderrFast("fx: unknown FX_PROVIDER; supported values are vercel and litellm\n");
+        exitFast(1);
+    };
+    if (provider_kind == .litellm and !provider_selection.supportsNativeInvocation(cli_args)) {
+        try writeStderrFast("fx: FX_PROVIDER=litellm currently supports native `fx ask` only\n");
+        exitFast(1);
+    }
+    const selected = if (provider_kind == .litellm and provider_selection.isNativeHelpInvocation(cli_args))
+        provider_selection.Selection{ .kind = .vercel }
+    else
+        provider_selection.resolve(
+            requested_provider,
+            io_mod.getenv("LITELLM_BASE_URL"),
+            io_mod.getenv("LITELLM_API_KEY"),
+            io_mod.getenv("FX_MODEL"),
+        ) catch |err| {
+            const message = switch (err) {
+                error.UnknownProvider => unreachable,
+                error.MissingLiteLlmBaseUrl => "fx: LiteLLM requires LITELLM_BASE_URL (typically ending in /v1)\n",
+                error.MissingLiteLlmApiKey => "fx: LiteLLM requires LITELLM_API_KEY; Vercel credentials are never used as a fallback\n",
+                error.MissingLiteLlmModel => "fx: LiteLLM requires FX_MODEL with a model exposed by the proxy\n",
+                error.InvalidLiteLlmBaseUrl => "fx: LITELLM_BASE_URL must use HTTPS, except loopback HTTP, and must not contain userinfo, a query, or a fragment\n",
+            };
+            try writeStderrFast(message);
+            exitFast(1);
+        };
+    const litellm_chat_url = if (selected.kind == .litellm)
+        try provider_selection.normalizedEndpoint(alloc, selected.base_url.?, "/chat/completions")
+    else
+        null;
+    defer if (litellm_chat_url) |url| alloc.free(url);
+    const litellm_models_url = if (selected.kind == .litellm)
+        try provider_selection.normalizedEndpoint(alloc, selected.base_url.?, "/models")
+    else
+        null;
+    defer if (litellm_models_url) |url| alloc.free(url);
     const cfg = if (cli_args.len == 0)
         emptyEntryConfig()
     else if (needsFullEntryConfig(cli_args))
-        fullEntryConfig()
+        fullEntryConfig(selected.kind, litellm_chat_url, litellm_models_url)
     else
         localEntryConfig();
 
@@ -3223,7 +3263,8 @@ test "native app preserves the built-in tool set without workspace metadata" {
     try std.testing.expectEqual(builtin_tools.advertisement_set.order.len, advertised.order.len);
 }
 
-fn fullEntryConfig() app_entry_runtime.Config {
+fn fullEntryConfig(provider_kind: provider_selection.Kind, litellm_chat_url: ?[]const u8, litellm_models_url: ?[]const u8) app_entry_runtime.Config {
+    const use_litellm = provider_kind == .litellm;
     return .{
         .version = version,
         .revision = build_options.git_commit,
@@ -3231,16 +3272,21 @@ fn fullEntryConfig() app_entry_runtime.Config {
         .command_catalog = builtin_commands.top_level_registry,
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = default_max_agent_steps,
-        .models_path = builtin_gateway.models_path,
+        .models_path = if (use_litellm) litellm_models_url.? else builtin_gateway.models_path,
         .gateway_retry_count = builtin_gateway.retry_count,
-        .gateway_chat_url = builtin_gateway.default_chat_url,
-        .gateway_provider = native_gateway_provider,
+        .gateway_chat_url = if (use_litellm) litellm_chat_url.? else builtin_gateway.default_chat_url,
+        .gateway_provider = if (use_litellm) builtin_litellm.provider else native_gateway_provider,
         .codex_agent_stream = builtin_providers.agentStream(.codex),
         .codex_cli_model_catalog = openai_codex_models.cli_model_catalog_provider,
         .codex_model_catalog = openai_codex_models.model_catalog_provider,
         .grok_agent_stream = builtin_providers.agentStream(.grok),
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
+        .external_api_key_env = if (use_litellm) "LITELLM_API_KEY" else null,
+        .missing_credential_message = if (use_litellm)
+            "LiteLLM requires LITELLM_API_KEY; Vercel credentials are never used as a fallback."
+        else
+            credentials.missing_credential_message,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
         .secret_store = native_host.secret_store,
@@ -3260,7 +3306,7 @@ fn fullEntryConfig() app_entry_runtime.Config {
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .load_mcp_runtime = builtin_mcp.loadRuntime,
         .acp_runner = .{ .run_fn = runAcpServer },
-        .permission_reviewer_provider = builtin_gateway.permission_reviewer.provider,
+        .permission_reviewer_provider = if (use_litellm) null else builtin_gateway.permission_reviewer.provider,
         .codex_permission_reviewer_provider = openai_codex_permission_reviewer.provider,
         .grok_permission_reviewer_provider = xai_grok_permission_reviewer.provider,
     };

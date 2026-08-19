@@ -23,6 +23,9 @@
     },
     "env_unset": [
       "AI_GATEWAY_API_KEY",
+      "FX_PROVIDER",
+      "LITELLM_API_KEY",
+      "LITELLM_BASE_URL",
       "VERCEL_OIDC_TOKEN"
     ],
     "timeout_seconds": 1800,

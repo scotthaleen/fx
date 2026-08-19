@@ -226,6 +226,8 @@ pub const Config = struct {
     codex_model_catalog: ?model_catalog.Provider = null,
     grok_agent_stream: ?agent_stream_provider.Provider = null,
     grok_model_catalog: ?model_catalog.Provider = null,
+    external_api_key_env: ?[]const u8 = null,
+    missing_credential_message: []const u8 = credentials.missing_credential_message,
     background_process_provider: background_process_provider.Provider =
         background_process_provider.unavailable_provider,
     secret_store: host.SecretStore,
@@ -393,6 +395,7 @@ const NotifyAttentionFn = *const fn (?*anyopaque) void;
 const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn) anyerror!PermissionApprovalPromptResult;
 const IsTtyFn = *const fn (?*anyopaque) bool;
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize) anyerror!app_lifecycle.StartupState;
+const LoadStartupStateWithoutCredentialsFn = *const fn (Allocator, []const u8, usize) anyerror!app_lifecycle.StartupState;
 const InitializeSessionStoresFn = *const fn (*AskContext) anyerror!void;
 const LoadSkillsFn = *const fn (
     Allocator,
@@ -415,6 +418,7 @@ const RunDeps = struct {
     stdout_is_tty: IsTtyFn = realStdoutIsTty,
     stderr_is_tty: IsTtyFn = realStderrIsTty,
     load_startup_state: LoadStartupStateFn = loadStartupStateDefault,
+    load_startup_state_without_credentials: LoadStartupStateWithoutCredentialsFn = app_lifecycle.loadStartupStateWithoutCredentials,
     initialize_session_stores: InitializeSessionStoresFn = initializeSessionStoresDefault,
     load_skills: LoadSkillsFn = app_runtime_setup.loadSkills,
     context_registry: context_contract.Registry,
@@ -1397,8 +1401,9 @@ fn missingCredentialResult(
     alloc: Allocator,
     options: RunOptions,
     provider: model_provider.ProviderId,
+    message_override: ?[]const u8,
 ) !PromptRunResult {
-    const message = if (provider == .codex)
+    const message = message_override orelse if (provider == .codex)
         credentials.missing_chatgpt_credential_message
     else if (provider == .grok)
         credentials.missing_grok_credential_message
@@ -1419,13 +1424,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     defer alloc.free(owned_prompt);
 
     try checkHeadlessCancellation(options.deps);
-    var startup = try options.deps.load_startup_state(
-        alloc,
-        cfg.gateway_provider.oauth_transport,
-        cfg.secret_store,
-        cfg.default_model,
-        cfg.default_agent_step_limit,
-    );
+    const external_api_key = if (cfg.external_api_key_env) |name| io_mod.getenv(name) else null;
+    var startup = if (cfg.external_api_key_env != null)
+        try options.deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit)
+    else
+        try options.deps.load_startup_state(alloc, cfg.gateway_provider.oauth_transport, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit);
     defer startup.deinit(alloc);
     try checkHeadlessCancellation(options.deps);
 
@@ -1459,8 +1462,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     );
     try checkHeadlessCancellation(options.deps);
 
-    if (!options.continue_recovery and options.resume_target == null and startup.credential == null) {
-        return missingCredentialResult(alloc, options, startup.provider);
+    if (!options.continue_recovery and options.resume_target == null and startup.credential == null and external_api_key == null) {
+        return missingCredentialResult(alloc, options, startup.provider, if (cfg.external_api_key_env != null) cfg.missing_credential_message else null);
     }
 
     var owned_resumed_model: ?[]u8 = null;
@@ -1543,7 +1546,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         model_provider.authorizesCredential(ctx.provider, credential.source)
     else
         false;
-    const credential: *const credentials.Credential = if (startup_matches_final_model)
+    const credential: ?*const credentials.Credential = if (external_api_key != null)
+        null
+    else if (startup_matches_final_model)
         &startup.credential.?
     else routed: {
         const preferred = if (startup.credential) |value| value.source else null;
@@ -1557,21 +1562,24 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         );
         routed_credential = resolution.credential;
         if (routed_credential == null) {
-            return missingCredentialResult(alloc, options, ctx.provider);
+            return missingCredentialResult(alloc, options, ctx.provider, null);
         }
         break :routed &routed_credential.?;
     };
-    const api_key = credential.token;
+    const api_key = external_api_key orelse credential.?.token;
     ctx.api_key = api_key;
-    ctx.gateway_team = credential.gatewayTeam();
-    ctx.credential_source = credential.source;
-    ctx.account_id = credential.accountId();
-    ctx.model_catalog_access = credentials.catalogAccessForCredentialAndAccount(
-        credential.source,
-        api_key,
-        credential.gatewayTeam(),
-        credential.accountId(),
-    );
+    ctx.gateway_team = if (credential) |value| value.gatewayTeam() else null;
+    ctx.credential_source = if (credential) |value| value.source else null;
+    ctx.account_id = if (credential) |value| value.accountId() else null;
+    ctx.model_catalog_access = if (credential) |value|
+        credentials.catalogAccessForCredentialAndAccount(
+            value.source,
+            api_key,
+            value.gatewayTeam(),
+            value.accountId(),
+        )
+    else
+        .{ .public_only = .no_credential };
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
     defer types.freeImageAttachmentSlice(alloc, restored_image_catalog);
@@ -1696,10 +1704,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .images = current_images,
         .authorized_image_catalog = authorized_image_catalog,
         .model = @constCast(ctx.model),
-        .api_key = api_key,
-        .gateway_team = if (credential.gatewayTeam()) |team| @constCast(team) else null,
-        .credential_source = credential.source,
-        .account_id = if (credential.accountId()) |account_id| @constCast(account_id) else null,
+        .api_key = @constCast(api_key),
+        .gateway_team = if (ctx.gateway_team) |team| @constCast(team) else null,
+        .credential_source = ctx.credential_source,
+        .account_id = if (ctx.account_id) |account_id| @constCast(account_id) else null,
         .provider = ctx.provider,
         .permission_mode = ctx.permission_mode,
         .history = context_history,

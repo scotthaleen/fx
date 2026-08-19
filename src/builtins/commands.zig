@@ -51,6 +51,7 @@ pub const top_level_specs = [_]TopLevelSpec{
             "TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.",
             "Operational progress and diagnostics are written to stderr. JSON output keeps raw Markdown in `output`.",
             "With --prompt-permissions, JSON and quiet requests may prompt on stderr only when stdin is a TTY.",
+            "LiteLLM: set FX_PROVIDER=litellm, LITELLM_BASE_URL, LITELLM_API_KEY, and FX_MODEL.",
         },
     },
     .{
