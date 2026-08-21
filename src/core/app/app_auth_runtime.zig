@@ -71,6 +71,18 @@ fn selectCatalogModel(
 
 pub fn Runtime(comptime App: type) type {
     return struct {
+        fn externalCredentialMode(app: *const App) bool {
+            return if (comptime @hasDecl(App, "externalCredentialMode")) app.externalCredentialMode() else false;
+        }
+
+        fn writeExternalCredentialNotice(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "auth",
+                .tone = .warning,
+                .body = "Login and account switching are unavailable while the host supplies a LiteLLM credential.",
+            }, true);
+        }
+
         fn ensurePromptCredential(app: *App) !bool {
             if (comptime provider_runtime.supported(App) and
                 @hasDecl(@TypeOf(app.auth), "selectForProvider"))
@@ -120,6 +132,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn runLoginCommand(app: *App) !void {
+            if (externalCredentialMode(app)) return writeExternalCredentialNotice(app);
             if (comptime !oauthAuthEnabled(App)) {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
@@ -138,6 +151,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn runLogoutCommand(app: *App, target: []const u8) !void {
+            if (externalCredentialMode(app)) return writeExternalCredentialNotice(app);
             if (comptime !oauthAuthEnabled(App)) {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
@@ -300,6 +314,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyPickerChoice(app: *App, choice: auth_runtime.Choice) !void {
+            if (externalCredentialMode(app)) return writeExternalCredentialNotice(app);
             if (comptime !oauthAuthEnabled(App)) {
                 try app.writeDomainNotice(.{
                     .topic = "auth",
