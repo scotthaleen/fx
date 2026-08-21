@@ -2300,7 +2300,7 @@ describe("cli: LiteLLM provider", () => {
           },
         );
         expect(result.code, result.stderr + result.stdout).toBe(0);
-        expect(result.stderr).toContain("YOLO enabled: permissions and sandboxing disabled");
+        expect(result.stderr).toContain("YOLO enabled: fx permission checks disabled");
         expect(result.stderr).not.toContain("litellm-tool-key");
         expect(JSON.parse(result.stdout).output.trim()).toBe("tool round trip complete");
         expect(server.requests).toHaveLength(2);
