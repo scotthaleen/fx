@@ -1,6 +1,7 @@
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
+const openai_json = @import("../core/openai/openai_json.zig");
 
 extern "fx" fn fx_http_stream_open(
     method_ptr: [*]const u8,
@@ -24,8 +25,24 @@ const provider_context = host_stream_provider.initContext(builtin_gateway.buildA
     .close_fn = close,
 });
 
+const openai_provider_context = host_stream_provider.initOpenAiContext(buildOpenAiRequest, .{
+    .context = null,
+    .open_fn = open,
+    .status_fn = status,
+    .next_fn = next,
+    .close_fn = close,
+});
+
 pub fn provider() stream_provider.Provider {
     return host_stream_provider.provider(@constCast(&provider_context));
+}
+
+pub fn openAiProvider() stream_provider.Provider {
+    return host_stream_provider.provider(@constCast(&openai_provider_context));
+}
+
+fn buildOpenAiRequest(_: ?*anyopaque, alloc: @import("std").mem.Allocator, request: stream_provider.BuildRequest) anyerror![]u8 {
+    return openai_json.buildRequest(alloc, request);
 }
 
 fn open(_: ?*anyopaque, method: []const u8, url: []const u8, headers: []const u8, body: []const u8) !i32 {

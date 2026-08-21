@@ -36,6 +36,31 @@
     * { box-sizing: border-box; }
     html, body, #terminal { width: 100%; height: 100%; margin: 0; }
     html, body { overflow: hidden; background: #111; }
+    #credential-gate {
+      position: fixed;
+      inset: 0;
+      z-index: 2;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      color: #f2f2f2;
+      font: 14px/1.5 "Geist Mono", monospace;
+      background: #111;
+    }
+    #credential-gate form { width: min(520px, 100%); }
+    #credential-gate h1 { margin: 0 0 8px; font-size: 20px; }
+    #credential-gate p { margin: 0 0 20px; color: #aaa; }
+    #credential-gate label { display: block; margin-bottom: 8px; }
+    #credential-gate input, #credential-gate button {
+      width: 100%;
+      border: 1px solid #444;
+      border-radius: 6px;
+      padding: 11px 12px;
+      color: #f2f2f2;
+      font: inherit;
+      background: #191919;
+    }
+    #credential-gate button { margin-top: 10px; cursor: pointer; background: #f2f2f2; color: #111; }
     #terminal .xterm {
       width: 100%;
       height: 100%;
@@ -56,11 +81,60 @@
   </script>
 </head>
 <body>
+  <div id="credential-gate">
+    <form id="credential-form">
+      <h1>Connect to LiteLLM</h1>
+      <p>Your key stays in this page's memory and is sent only to the configured LiteLLM chat endpoint.</p>
+      <label for="litellm-key">LiteLLM API key</label>
+      <input id="litellm-key" name="litellm-key" type="password" required autocomplete="off" spellcheck="false">
+      <button type="submit">Start fx</button>
+    </form>
+  </div>
   <div id="terminal"></div>
   <script type="module">
     import { Terminal } from "@xterm/xterm";
     import { FitAddon } from "@xterm/addon-fit";
     import { createFxTerminal, supportsJspi, xtermAdapter } from "./browser.js";
+
+    const litellmChatUrl = "https://litellm.clyde.blinkyhub.com/v1/chat/completions";
+    const litellmModel = "bedrock-openai-gpt-5-5";
+    const credentialForm = document.querySelector("#credential-form");
+    const credentialInput = document.querySelector("#litellm-key");
+    const credentialGate = document.querySelector("#credential-gate");
+
+    const keySubmitted = new Promise((resolve) => {
+      credentialForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const key = credentialInput.value;
+        if (!key) return;
+        credentialInput.value = "";
+        credentialGate.remove();
+        resolve(key);
+      }, { once: true });
+    });
+    credentialForm.dataset.ready = "true";
+
+    const litellmKey = await keySubmitted;
+    const guardedFetch = (input, init = {}) => {
+      const url = typeof input === "string" ? input : input?.url;
+      if (url !== litellmChatUrl) throw new Error("Blocked non-LiteLLM network request");
+      if (init.method !== "POST") throw new Error("Blocked invalid LiteLLM request method");
+      const headers = new Headers(init.headers);
+      const allowedHeaders = new Set(["accept", "authorization", "content-type"]);
+      for (const [name] of headers) {
+        if (!allowedHeaders.has(name)) throw new Error("Blocked invalid LiteLLM request header");
+      }
+      if (headers.get("authorization") !== `Bearer ${litellmKey}` ||
+          headers.get("content-type") !== "application/json" ||
+          headers.get("accept") !== "text/event-stream") {
+        throw new Error("Blocked invalid LiteLLM request headers");
+      }
+      const body = JSON.parse(new TextDecoder().decode(init.body));
+      if (body.model !== litellmModel || !Array.isArray(body.messages)) {
+        throw new Error("Blocked invalid LiteLLM request body");
+      }
+      return globalThis.fetch(url, { ...init, redirect: "error" });
+    };
 
     const terminal = new Terminal({
       cursorBlink: true,
@@ -116,60 +190,6 @@
       },
       clear(workspaceRoot) { localStorage.removeItem(`fx.term.history.${workspaceRoot}`); },
     };
-    const oauthSessionKey = "fx.term.oauth-session";
-    const oauthRevisionConflict = () => {
-      const error = new Error("OAuth session revision conflict");
-      error.code = "FX_OAUTH_SESSION_REVISION_CONFLICT";
-      return error;
-    };
-    const encodeOpaqueBytes = (bytes) => {
-      let binary = "";
-      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-      }
-      return btoa(binary);
-    };
-    const decodeOpaqueBytes = (value) => {
-      const binary = atob(value);
-      return Uint8Array.from(binary, (byte) => byte.charCodeAt(0));
-    };
-    const loadOAuthRecord = () => {
-      const value = localStorage.getItem(oauthSessionKey);
-      if (value === null) return null;
-      try {
-        const record = JSON.parse(value);
-        if (typeof record?.bytes !== "string" || typeof record?.revision !== "string") throw new Error();
-        return { bytes: decodeOpaqueBytes(record.bytes), revision: record.revision };
-      } catch {
-        localStorage.removeItem(oauthSessionKey);
-        return null;
-      }
-    };
-    const oauthSessionStore = {
-      load() {
-        const record = loadOAuthRecord();
-        return record ? { bytes: record.bytes.slice(), revision: record.revision } : null;
-      },
-      commit(bytes, expectedRevision) {
-        if (!(bytes instanceof Uint8Array)) throw new TypeError("OAuth session bytes must be opaque Uint8Array data");
-        const current = loadOAuthRecord();
-        if (current?.revision !== expectedRevision) throw oauthRevisionConflict();
-        const revision = crypto.randomUUID();
-        localStorage.setItem(oauthSessionKey, JSON.stringify({
-          bytes: encodeOpaqueBytes(bytes),
-          revision,
-        }));
-        return { revision };
-      },
-      remove(expectedRevision) {
-        const current = loadOAuthRecord();
-        if (!current) return "missing";
-        if (current.revision !== expectedRevision) throw oauthRevisionConflict();
-        localStorage.removeItem(oauthSessionKey);
-        return true;
-      },
-    };
-
     if (!supportsJspi()) {
       terminal.write("fx requires Chrome or Edge 137+ with JSPI support.\r\n");
       window.__fxTerminal = { terminal, fitAddon, resizeObserver, unsupported: true };
@@ -177,10 +197,15 @@
       const runtime = await createFxTerminal({
         wasm: globalThis.__fxWasmModule,
         terminal: xtermAdapter(terminal),
-        env: { AI_GATEWAY_API_KEY: localStorage.getItem("FX_API_KEY") || "" },
+        env: {
+          FX_PROVIDER: "litellm",
+          FX_MODEL: litellmModel,
+          LITELLM_CHAT_URL: litellmChatUrl,
+          AI_GATEWAY_API_KEY: litellmKey,
+        },
+        fetch: guardedFetch,
         configStore,
         promptHistoryStore,
-        oauthSessionStore,
       });
       window.__fxTerminal = { runtime, terminal, fitAddon, resizeObserver };
     }

@@ -350,9 +350,28 @@ Interactive terminal: http://localhost:8080/sdk/term-demo.html
 ```
 
 These are local development pages and are not publicly hosted links.
-The interactive terminal reads an optional AI Gateway key from the browser's
-`localStorage.FX_API_KEY`. Without that key, the page uses a localStorage-backed
-OAuth session store so `fx login` can persist and refresh a browser login.
+
+The interactive terminal is a direct-browser LiteLLM BYOK proof of concept. It
+shows a password field before starting fx, then sends OpenAI-compatible chat
+completion requests directly to
+`https://litellm.clyde.blinkyhub.com/v1/chat/completions` with the fixed model
+`bedrock-openai-gpt-5-5`. Serve it from `http://127.0.0.1:8080` so the page uses
+the origin allowed by the LiteLLM endpoint's CORS policy.
+
+The entered key remains in page and WebAssembly memory only for the page
+lifetime. The demo does not put it in browser storage, the DOM after submission,
+URLs, logs, events, or generated assets. Its custom fetch adapter rejects every
+URL except the exact chat-completions endpoint, requires `POST`, validates the
+fixed model and OpenAI messages body, limits headers, and disables redirects.
+Model catalog warmup, credits, browser login, teams, Gateway usage, web search,
+and permission auto-review are unavailable in this explicit provider mode.
+
+Internally, this proof of concept passes the external key through the existing
+`AI_GATEWAY_API_KEY` WebAssembly environment slot because the interactive auth
+runtime currently models only Vercel credential source names. The selected
+stream provider, URL, fixed model, disabled account surfaces, and JavaScript
+egress guard prevent that alias from composing a Vercel request. The key is not
+persisted or presented as a Vercel credential by the demo UI.
 
 Maintainer references:
 

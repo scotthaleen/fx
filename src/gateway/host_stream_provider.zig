@@ -2,6 +2,8 @@ const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const gateway_client = @import("client.zig");
+const openai_sse = @import("../core/openai/openai_sse.zig");
+const openai_json = @import("../core/openai/openai_json.zig");
 
 const Allocator = std.mem.Allocator;
 const max_error_body_bytes = 1024 * 1024;
@@ -34,7 +36,10 @@ pub const Transport = struct {
 pub const ProviderContext = struct {
     build_fn: stream_provider.BuildFn,
     transport: Transport,
+    protocol: Protocol = .gateway,
 };
+
+pub const Protocol = enum { gateway, openai };
 
 pub fn provider(context: *ProviderContext) stream_provider.Provider {
     return .{
@@ -46,6 +51,10 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
 
 pub fn initContext(build_fn: stream_provider.BuildFn, transport: Transport) ProviderContext {
     return .{ .build_fn = build_fn, .transport = transport };
+}
+
+pub fn initOpenAiContext(build_fn: stream_provider.BuildFn, transport: Transport) ProviderContext {
+    return .{ .build_fn = build_fn, .transport = transport, .protocol = .openai };
 }
 
 fn build(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.BuildRequest) anyerror![]u8 {
@@ -65,18 +74,24 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.Request) 
     try headers.appendSlice(alloc, &.{
         .{ .name = "content-type", .value = "application/json" },
         .{ .name = "authorization", .value = auth },
-        .{ .name = "HTTP-Referer", .value = "https://github.com/vercel-labs/fx" },
-        .{ .name = "X-Title", .value = "fx" },
-        .{ .name = "ai-gateway-protocol-version", .value = "0.0.1" },
-        .{ .name = "ai-language-model-specification-version", .value = "4" },
-        .{ .name = "ai-language-model-id", .value = request.model },
-        .{ .name = "ai-language-model-streaming", .value = "true" },
     });
-    if (request.team) |team| if (team.len > 0) try headers.append(alloc, .{ .name = "x-vercel-ai-gateway-team", .value = team });
-    if (request.session_id) |session_id| if (session_id.len > 0) try headers.appendSlice(alloc, &.{
-        .{ .name = "x-session-id", .value = session_id },
-        .{ .name = "x-session-affinity", .value = session_id },
-    });
+    if (context.protocol == .gateway) {
+        try headers.appendSlice(alloc, &.{
+            .{ .name = "HTTP-Referer", .value = "https://github.com/vercel-labs/fx" },
+            .{ .name = "X-Title", .value = "fx" },
+            .{ .name = "ai-gateway-protocol-version", .value = "0.0.1" },
+            .{ .name = "ai-language-model-specification-version", .value = "4" },
+            .{ .name = "ai-language-model-id", .value = request.model },
+            .{ .name = "ai-language-model-streaming", .value = "true" },
+        });
+        if (request.team) |team| if (team.len > 0) try headers.append(alloc, .{ .name = "x-vercel-ai-gateway-team", .value = team });
+        if (request.session_id) |session_id| if (session_id.len > 0) try headers.appendSlice(alloc, &.{
+            .{ .name = "x-session-id", .value = session_id },
+            .{ .name = "x-session-affinity", .value = session_id },
+        });
+    } else {
+        try headers.append(alloc, .{ .name = "accept", .value = "text/event-stream" });
+    }
 
     var headers_json: std.Io.Writer.Allocating = .init(alloc);
     defer headers_json.deinit();
@@ -106,16 +121,29 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.Request) 
 
     var reader: HostStreamReader = undefined;
     reader.init(transport, handle, request.cancel_flag, request.cooperative_pulse);
-    const completion = gateway_client.consumeGatewaySseStream(
-        alloc,
-        &reader.interface,
-        request.callback_ctx,
-        request.on_content_chunk,
-        request.on_tool_start,
-        request.on_reasoning_chunk,
-        request.cancel_flag,
-        request.content_capture_limit,
-    ) catch |err| switch (err) {
+    const completion = switch (context.protocol) {
+        .gateway => gateway_client.consumeGatewaySseStream(
+            alloc,
+            &reader.interface,
+            request.callback_ctx,
+            request.on_content_chunk,
+            request.on_tool_start,
+            request.on_reasoning_chunk,
+            request.cancel_flag,
+            request.content_capture_limit,
+        ),
+        .openai => openai_sse.consume(
+            alloc,
+            &reader.interface,
+            request.callback_ctx,
+            request.on_content_chunk,
+            request.on_tool_start,
+            request.on_reasoning_chunk,
+            request.on_tool_input_chunk,
+            request.cancel_flag,
+            request.content_capture_limit,
+        ),
+    } catch |err| switch (err) {
         error.ReadFailed => return if (request.cancel_flag.load(.seq_cst) or reader.aborted) error.Cancelled else error.HostStreamFailed,
         else => return err,
     };
@@ -338,4 +366,105 @@ test "host stream reader throttles cooperative pulses" {
     try std.testing.expectEqual(@as(usize, 1), trace.calls);
     try reader.pulseIfDueAt(awake_timestamp(200));
     try std.testing.expectEqual(@as(usize, 2), trace.calls);
+}
+
+test "OpenAI host protocol builds messages and omits Gateway headers" {
+    const Fake = struct {
+        const sse =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"direct\"},\"finish_reason\":null}]}\n\n" ++
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+            "data: [DONE]\n\n";
+
+        offset: usize = 0,
+        request_valid: bool = false,
+        streamed: std.ArrayList(u8) = .empty,
+
+        fn build(_: ?*anyopaque, alloc: Allocator, request: stream_provider.BuildRequest) anyerror![]u8 {
+            return openai_json.buildRequest(alloc, request);
+        }
+
+        fn open(raw: ?*anyopaque, method: []const u8, _: []const u8, headers: []const u8, body: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.request_valid = std.mem.eql(u8, method, "POST") and
+                std.mem.find(u8, headers, "content-type") != null and
+                std.mem.find(u8, headers, "authorization") != null and
+                std.mem.find(u8, headers, "accept") != null and
+                std.mem.find(u8, headers, "vercel") == null and
+                std.mem.find(u8, headers, "ai-language-model") == null and
+                std.mem.find(u8, headers, "HTTP-Referer") == null and
+                std.mem.find(u8, headers, "X-Title") == null and
+                std.mem.find(u8, body, "\"messages\"") != null and
+                std.mem.find(u8, body, "\"prompt\"") == null;
+            return 1;
+        }
+
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, sse.len - self.offset);
+            if (len == 0) return 0;
+            @memcpy(out[0..len], sse[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+
+        fn close(_: ?*anyopaque, _: i32) void {}
+
+        fn content(raw: *anyopaque, chunk: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.streamed.appendSlice(std.testing.allocator, chunk) catch unreachable;
+        }
+    };
+
+    var fake: Fake = .{};
+    defer fake.streamed.deinit(std.testing.allocator);
+    var context = initOpenAiContext(Fake.build, .{
+        .context = &fake,
+        .open_fn = Fake.open,
+        .status_fn = Fake.status,
+        .next_fn = Fake.next,
+        .close_fn = Fake.close,
+    });
+    const selected = provider(&context);
+    const messages = [_]@import("../core/shared/types.zig").ChatMessage{.{ .role = .user, .content = "hello" }};
+    const payload = try selected.build(std.testing.allocator, .{
+        .model = "fixed-model",
+        .serialized_tools = "[]",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(payload);
+    try std.testing.expect(std.mem.find(u8, payload, "\"model\":\"fixed-model\"") != null);
+    try std.testing.expect(std.mem.find(u8, payload, "\"messages\"") != null);
+
+    var delivery: stream_provider.DeliveryCertainty = .init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var result = try selected.stream(std.testing.allocator, .{
+        .api_key = "sentinel",
+        .team = "must-not-send",
+        .session_id = "must-not-send",
+        .model = "fixed-model",
+        .retry_count = 0,
+        .chat_url = "https://proxy.test/v1/chat/completions",
+        .payload = payload,
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .callback_ctx = &fake,
+        .on_content_chunk = Fake.content,
+        .on_tool_start = null,
+        .on_reasoning_chunk = null,
+        .cancel_flag = &cancel,
+    });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(fake.request_valid);
+    try std.testing.expectEqualStrings("direct", fake.streamed.items);
+    try std.testing.expectEqualStrings("direct", result.completion.content.?);
 }
